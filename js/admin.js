@@ -690,12 +690,74 @@ function toggleSidebar(){document.getElementById('sidebar').classList.toggle('op
 function closeSidebar(){document.getElementById('sidebar').classList.remove('open');document.getElementById('sidebar-overlay').classList.remove('visible');}
 
 // ── AUTH ──
-auth.onAuthStateChanged(user=>{
+function showLoginError(msg){
+  const err=document.getElementById('login-error');
+  err.textContent=msg;
+  err.style.display='block';
+  err.scrollIntoView({block:'nearest'});
+}
+
+// Traduce los errores de Firebase a un mensaje claro. Nunca devuelve vacío:
+// si el error no está previsto, enseña el código para poder buscarlo.
+function loginErrorMessage(e){
+  if(typeof firebase==='undefined'||typeof firebase.auth!=='function')
+    return 'No se ha podido cargar Firebase. Revisa la conexión o desactiva el bloqueador de anuncios y recarga la página.';
+  let code=e?.code||'';
+  const raw=String(e?.message||'');
+  // Esta versión del SDK devuelve como "internal-error" algunas respuestas nuevas del servidor.
+  if(raw.includes('INVALID_LOGIN_CREDENTIALS'))code='auth/invalid-login-credentials';
+  const credenciales='Email o contraseña incorrectos, o esa cuenta no tiene contraseña. Usa «¿Olvidaste tu contraseña?» para crear una nueva.';
+  const messages={
+    'auth/invalid-login-credentials':credenciales,
+    'auth/invalid-credential':credenciales,
+    'auth/wrong-password':credenciales,
+    'auth/user-not-found':credenciales,
+    'auth/invalid-email':'El email no está bien escrito.',
+    'auth/missing-email':'Escribe tu email.',
+    'auth/user-disabled':'Esta cuenta está deshabilitada en Firebase.',
+    'auth/too-many-requests':'Demasiados intentos. Espera unos minutos y vuelve a probar.',
+    'auth/network-request-failed':'Error de red: no se ha podido conectar con Firebase. Revisa la conexión o el bloqueador de anuncios.',
+    'auth/operation-not-allowed':'Este método de acceso está desactivado en Firebase (Authentication → Método de acceso).',
+    'auth/unauthorized-domain':'Este dominio no está autorizado en Firebase (Authentication → Configuración → Dominios autorizados).',
+    'auth/popup-blocked':'El navegador ha bloqueado la ventana de Google. Permite las ventanas emergentes para esta web y vuelve a probar.',
+    'auth/popup-closed-by-user':'Se ha cerrado la ventana de Google antes de terminar.',
+    'auth/cancelled-popup-request':'Ya había otra ventana de Google abierta. Vuelve a probar.',
+    'auth/web-storage-unsupported':'El navegador bloquea el almacenamiento que necesita el inicio de sesión. Permite las cookies para esta web.'
+  };
+  return messages[code]||('No se ha podido iniciar sesión ('+(code||raw||'error desconocido')+').');
+}
+
+// Los mensajes de contacto solo los puede leer el administrador: sirven para
+// saber si la cuenta tiene permiso según las reglas de Firestore.
+// Devuelve 'ok', 'denied' o 'unknown' (sin respuesta clara, p. ej. sin red).
+async function checkAdminAccess(){
+  let timer;
+  try{
+    await Promise.race([
+      db.collection('messages').limit(1).get({source:'server'}),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('timeout')),8000);})
+    ]);
+    return 'ok';
+  }catch(e){
+    console.error(e);
+    return e.code==='permission-denied'?'denied':'unknown';
+  }finally{clearTimeout(timer);}
+}
+
+auth.onAuthStateChanged(async user=>{
   if(user){
+    const access=await checkAdminAccess();
+    if(auth.currentUser?.uid!==user.uid)return;
+    if(access==='denied'){
+      await auth.signOut();
+      showLoginError('Has entrado con '+(user.email||'una cuenta sin email')+', pero esa cuenta no tiene permiso de administrador.');
+      return;
+    }
+    if(access==='unknown')toast('Has entrado, pero la base de datos no responde. Revisa la conexión y recarga.','error');
     document.getElementById('login-screen').style.display='none';
     document.getElementById('app').classList.add('visible');
-    document.getElementById('user-avatar').textContent=user.email.slice(0,2).toUpperCase();
-    document.getElementById('user-email-display').textContent=user.email;
+    document.getElementById('user-avatar').textContent=(user.email||'?').slice(0,2).toUpperCase();
+    document.getElementById('user-email-display').textContent=user.email||'';
     loadDashboardStats();
   }else{
     document.getElementById('login-screen').style.display='flex';
@@ -704,14 +766,14 @@ auth.onAuthStateChanged(user=>{
 });
 
 async function doLogin(){
-  const email=document.getElementById('login-email').value,pass=document.getElementById('login-pass').value;
+  const email=document.getElementById('login-email').value.trim(),pass=document.getElementById('login-pass').value;
   const btn=document.getElementById('login-btn'),err=document.getElementById('login-error');
-  if(!email||!pass)return;
+  if(!email||!pass){showLoginError('Escribe el email y la contraseña.');return;}
   btn.innerHTML='<div class="spinner"></div>';btn.disabled=true;err.style.display='none';
   try{await auth.signInWithEmailAndPassword(email,pass);}
   catch(e){
-    err.textContent = e.code === 'auth/too-many-requests' ? 'Demasiados intentos. Inténtalo más tarde.' : 'Email o contraseña incorrectos.';
-    err.style.display='block';
+    console.error(e);
+    showLoginError(loginErrorMessage(e));
   }finally{btn.innerHTML='<i data-feather="log-in"></i> Entrar';btn.disabled=false;feather.replace();}
 }
 
@@ -722,8 +784,8 @@ async function doGoogleLogin(){
     const provider = new firebase.auth.GoogleAuthProvider();
     await auth.signInWithPopup(provider);
   } catch(e) {
-    err.textContent = 'Error: ' + e.message;
-    err.style.display='block';
+    console.error(e);
+    showLoginError(loginErrorMessage(e));
   } finally {
     btn.innerHTML='<svg style="width:18px;height:18px;margin-right:8px;" viewBox="0 0 24 24"><path fill="currentColor" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="currentColor" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="currentColor" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="currentColor" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg> Iniciar sesión con Google';
     btn.disabled=false;
@@ -732,9 +794,17 @@ async function doGoogleLogin(){
 
 
 async function doResetPassword(){
-  const email=document.getElementById('login-email').value;
-  if(!email){alert('Introduce tu email primero.');return;}
-  await auth.sendPasswordResetEmail(email);toast('Email de recuperación enviado.','success');
+  const email=document.getElementById('login-email').value.trim();
+  document.getElementById('login-error').style.display='none';
+  if(!email){showLoginError('Escribe tu email arriba y vuelve a pulsar «¿Olvidaste tu contraseña?».');return;}
+  try{
+    await auth.sendPasswordResetEmail(email);
+    // Firebase no avisa si el email no tiene cuenta.
+    alert('Si ese email tiene cuenta en el panel, recibirás un correo para poner una contraseña nueva. Mira también en spam.');
+  }catch(e){
+    console.error(e);
+    showLoginError(loginErrorMessage(e));
+  }
 }
 function doLogout(){auth.signOut();}
 
@@ -758,7 +828,7 @@ async function loadDashboardStats(){
     document.getElementById('dashboard-recent-news').innerHTML=recentNews.length
       ?recentNews.map(d=>`<div style="padding:.6rem 0;border-bottom:1px solid rgba(255,255,255,0.05);display:flex;justify-content:space-between;align-items:center;"><span style="font-weight:600;font-size:.82rem;color:rgba(255,255,255,0.8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;margin-right:.5rem;">${d.data().title}</span><span class="badge badge-blue">${d.data().tag||'CLUB'}</span></div>`).join('')
       :'<div style="color:rgba(255,255,255,0.3);font-size:.82rem;text-align:center;padding:1rem;">Sin noticias todavía</div>';
-  }catch(e){console.error(e);}
+  }catch(e){console.error(e);toast('No se han podido cargar los datos del panel.','error');}
 }
 
 // ── NOTICIAS ──
@@ -2177,3 +2247,6 @@ window.showSection = function(id) {
     renderEscudosRivales();
   }
 }
+
+// admin.html comprueba esta marca para avisar si el panel no ha cargado.
+window.adminReady=true;
